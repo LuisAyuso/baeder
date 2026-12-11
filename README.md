@@ -93,3 +93,7 @@ rsvg-convert -w 432 -h 432 app/launcher.svg -o app/res/drawable-xxxhdpi/ic_launc
 cargo test --workspace
 cargo clippy --workspace --all-targets
 ```
+
+## License
+
+[MIT](LICENSE). The icons are Lucide's, under the ISC license.
