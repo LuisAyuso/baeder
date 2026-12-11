@@ -55,10 +55,18 @@ Au 3–4 days ago, Dampfbad Salurner Straße full on Saturdays.
 cargo run -p baeder                     # desktop, talks to 127.0.0.1:8080
 ```
 
-The server address is fixed at build time through `BAEDER_API`. Without it,
-the desktop uses `http://127.0.0.1:8080` and Android uses
-`http://10.0.2.2:8080`, which is the host machine from the emulator. The app
-allows plain HTTP, for a server on the local network.
+The server address is set in the settings (the gear in the header); a
+scheme-less address like `192.168.1.10:8080` gets `http://`. Until then the
+app uses the default from `BAEDER_API` at build time, or without it
+`http://127.0.0.1:8080` on the desktop and `http://10.0.2.2:8080` on Android,
+which is the host machine from the emulator. The app allows plain HTTP, for a
+server on the local network.
+
+The app keeps the last answer to every request. While the server can't be
+reached it shows those under a note saying so, and keeps retrying every
+10 seconds. Both the address and the saved answers live in the app's
+internal storage on Android, and in `$XDG_DATA_HOME/baeder` (or
+`~/.local/share/baeder`) on the desktop.
 
 ### Android
 
@@ -78,7 +86,7 @@ need `CARGO_APK_RELEASE_KEYSTORE` and `CARGO_APK_RELEASE_KEYSTORE_PASSWORD`.
 ### Icons
 
 The icons are from [Lucide](https://lucide.dev/icons/) (ISC license):
-`waves-ladder`, `flame`, `door-closed` and `cloud-off` in `app/icons/`, and
+`waves-ladder`, `flame`, `door-closed`, `cloud-off` and `settings` in `app/icons/`, and
 `person-swimming` for the launcher icon in `app/launcher.svg`. dfui reads no
 SVG, so after changing them regenerate the shapes and the launcher PNG:
 

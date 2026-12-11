@@ -7,17 +7,20 @@ use std::time::Duration;
 use dfui::source::Polled;
 use dfui::taffy::AlignItems;
 use dfui::widgets::{
-    Snapshot, Styled, button, column, container, heading, icon, page, progress, row, scroll,
-    segmented, spinner, stateful, stream_builder, text,
+    Snapshot, Styled, button, column, container, heading, icon, icon_button, page, progress, row,
+    scroll, segmented, spacer, spinner, stateful, stream_builder, text, text_input,
 };
-use dfui::{App, Color, Element, Handle, Latest, Role, Shape, blocking, polled};
+use dfui::{App, Color, Element, EventCx, Handle, Latest, Role, Shape, blocking, polled};
 use dfui_plot::{Stat, bar, boxplot, line, plot};
 use jiff::civil::DateTime;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
-/// Set `BAEDER_API` at build time for a phone; the default reaches the
-/// development machine from the emulator or the desktop.
+mod store;
+
+/// The server until one is set in the settings; `BAEDER_API` at build time
+/// changes it, and the default reaches the development machine from the
+/// emulator or the desktop.
 pub const API: &str = match option_env!("BAEDER_API") {
     Some(url) => url,
     None if cfg!(target_os = "android") => "http://10.0.2.2:8080",
@@ -55,32 +58,56 @@ fn vienna_now() -> DateTime {
     jiff::Zoned::now().with_time_zone(VIENNA.clone()).datetime()
 }
 
-fn get<T: DeserializeOwned>(path: &str) -> Result<T, String> {
+/// An answer from the server, or the saved one while it can't be reached.
+pub struct Fetched<T> {
+    pub data: T,
+    /// Why the server didn't answer, when `data` is the saved copy.
+    pub offline: Option<String>,
+}
+
+fn download(server: &str, path: &str) -> Result<String, String> {
     static AGENT: LazyLock<ureq::Agent> = LazyLock::new(|| {
         ureq::Agent::config_builder()
             .timeout_global(Some(Duration::from_secs(15)))
             .build()
             .into()
     });
-    let body = AGENT
-        .get(format!("{API}{path}"))
+    AGENT
+        .get(format!("{server}{path}"))
         .call()
         .and_then(|mut r| r.body_mut().read_to_string())
-        .map_err(|e| e.to_string())?;
-    serde_json::from_str(&body).map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())
 }
 
-/// Calls `fetch` on a thread now and again every few minutes, sooner after a failure.
+fn get<T: DeserializeOwned>(server: &str, path: &str) -> Result<Fetched<T>, String> {
+    let parse = |body: &str| serde_json::from_str(body).map_err(|e| e.to_string());
+    match download(server, path) {
+        Ok(body) => {
+            let data = parse(&body)?;
+            store::save(path, &body);
+            Ok(Fetched { data, offline: None })
+        }
+        Err(e) => {
+            let body = store::cached(path).ok_or_else(|| e.clone())?;
+            Ok(Fetched { data: parse(&body)?, offline: Some(e) })
+        }
+    }
+}
+
+/// Calls `fetch` on a thread now and again every few minutes, sooner while offline.
 fn poll<T: Send + 'static>(
-    fetch: impl Fn() -> Result<T, String> + Send + Sync + 'static,
-) -> Polled<Result<T, String>> {
+    fetch: impl Fn() -> Result<Fetched<T>, String> + Send + Sync + 'static,
+) -> Polled<Result<Fetched<T>, String>> {
     let fetch = Arc::new(fetch);
     polled(
         move || {
             let fetch = fetch.clone();
             blocking(move |_| fetch())
         },
-        |r| Some(if r.is_ok() { REFRESH } else { RETRY }),
+        |r| match r {
+            Ok(f) if f.offline.is_none() => Some(REFRESH),
+            _ => Some(RETRY),
+        },
     )
 }
 
@@ -90,6 +117,7 @@ struct Icons {
     sauna: Shape,
     closed: Shape,
     offline: Shape,
+    settings: Shape,
 }
 
 pub struct Baeder {
@@ -114,6 +142,7 @@ impl Baeder {
             sauna: shape!("flame"),
             closed: shape!("door-closed"),
             offline: shape!("cloud-off"),
+            settings: shape!("settings"),
         };
         Baeder { icons }
     }
@@ -126,17 +155,30 @@ impl Default for Baeder {
 }
 
 #[derive(Default)]
+enum Screen {
+    #[default]
+    List,
+    Detail(Facility),
+    Settings,
+}
+
+#[derive(Default)]
 struct Ui {
-    open: Option<Facility>,
+    screen: Screen,
     range: usize,
+    /// The server address being edited in the settings.
+    draft: String,
+    /// Why the draft couldn't be saved.
+    error: Option<String>,
 }
 
 impl App for Baeder {
     fn view(&self) -> Element {
         let icons = self.icons.clone();
-        stateful(move |ui: &Ui, h| match &ui.open {
-            None => list_page(&icons, h),
-            Some(f) => detail_page(&icons, f, ui.range, h),
+        stateful(move |ui: &Ui, h| match &ui.screen {
+            Screen::List => list_page(&icons, h),
+            Screen::Detail(f) => detail_page(&icons, f, ui.range, h),
+            Screen::Settings => settings_page(ui, h),
         })
         .into()
     }
@@ -146,23 +188,58 @@ impl App for Baeder {
     }
 }
 
-type Loaded<T> = Snapshot<Latest<Result<T, String>>>;
+type Loaded<T> = Snapshot<Latest<Result<Fetched<T>, String>>>;
+
+fn open_settings(cx: &mut EventCx, h: Handle<Ui>) {
+    cx.update(h, |ui: &mut Ui| {
+        ui.draft = store::server();
+        ui.error = None;
+        ui.screen = Screen::Settings;
+    });
+}
+
+/// `content` under a note that it's the saved copy, while offline.
+fn with_banner(icons: &Icons, offline: &Option<String>, content: Element) -> Element {
+    let Some(e) = offline else { return content };
+    let banner = row([
+        icon(&icons.offline).size(20.0).color(Role::Muted).into(),
+        column([
+            text("Server nicht erreichbar, gespeicherte Daten").size(13.0).into(),
+            text(e.clone()).size(11.0).color(Role::Muted).max_lines(1).into(),
+        ])
+        .gap(2.0)
+        .grow(1.0)
+        .min_width(0.0)
+        .into(),
+    ])
+    .gap(10.0)
+    .align(AlignItems::CENTER);
+    column([
+        container(banner).bg(Role::Track).radius(8.0).padding(10.0).into(),
+        column([content]).fill().into(),
+    ])
+    .gap(8.0)
+    .fill()
+    .into()
+}
 
 fn list_page(icons: &Icons, h: Handle<Ui>) -> Element {
-    let icons = icons.clone();
+    let server = store::server();
+    let list_icons = icons.clone();
     let list = stream_builder(
-        (),
-        |_| poll(|| get::<Vec<Facility>>("/api/facilities")),
+        server.clone(),
+        move |_| poll(move || get::<Vec<Facility>>(&server, "/api/facilities")),
         move |snap: &Loaded<Vec<Facility>>| -> Element {
+            let icons = &list_icons;
             match snap.data.get() {
                 None => loading(),
-                Some(Err(e)) => offline(&icons, e),
-                Some(Ok(all)) => {
+                Some(Err(e)) => offline(icons, e, h),
+                Some(Ok(Fetched { data: all, offline })) => {
                     let section = |title: &str, sauna: bool| -> Vec<Element> {
                         let mut fs: Vec<&Facility> =
                             all.iter().filter(|f| f.sauna() == sauna).collect();
                         fs.sort_by_key(|f| (f.now.is_none(), f.name.clone()));
-                        let rows = fs.into_iter().map(|f| facility_row(&icons, f, h));
+                        let rows = fs.into_iter().map(|f| facility_row(icons, f, h));
                         std::iter::once(
                             text(title).size(14.0).color(Role::Muted).padding_top(12.0).into(),
                         )
@@ -171,12 +248,20 @@ fn list_page(icons: &Icons, h: Handle<Ui>) -> Element {
                     };
                     let mut items = section("Hallenbäder", false);
                     items.extend(section("Saunen", true));
-                    scroll(column(items).gap(4.0)).fill().into()
+                    let list = scroll(column(items).gap(4.0)).fill().into();
+                    with_banner(icons, offline, list)
                 }
             }
         },
     );
-    page(heading("Bäder Innsbruck")).child(list.fill()).into()
+    let title = row([
+        heading("Bäder Innsbruck").into(),
+        spacer().grow(1.0).into(),
+        icon_button(&icons.settings).on_click(move |cx| open_settings(cx, h)).into(),
+    ])
+    .align(AlignItems::CENTER)
+    .grow(1.0);
+    page(title).child(list.fill()).into()
 }
 
 fn level(p: u8) -> Color {
@@ -227,30 +312,28 @@ fn facility_row(icons: &Icons, f: &Facility, h: Handle<Ui>) -> Element {
     .list_item()
     .on_click(move |cx| {
         let f = open.clone();
-        cx.update(h, move |ui: &mut Ui| ui.open = Some(f));
+        cx.update(h, move |ui: &mut Ui| ui.screen = Screen::Detail(f));
     })
     .into()
 }
 
 fn detail_page(icons: &Icons, f: &Facility, range: usize, h: Handle<Ui>) -> Element {
     let icons = icons.clone();
-    let id = f.id.clone();
+    let server = store::server();
+    let path = format!("/api/history/{}?days={HISTORY_DAYS}", f.id);
     let charts = stream_builder(
-        id.clone(),
-        move |_| {
-            let path = format!("/api/history/{id}?days={HISTORY_DAYS}");
-            poll(move || get::<Vec<Point>>(&path))
-        },
+        (server.clone(), path.clone()),
+        move |_| poll(move || get::<Vec<Point>>(&server, &path)),
         move |snap: &Loaded<Vec<Point>>| -> Element {
             match snap.data.get() {
                 None => loading(),
-                Some(Err(e)) => offline(&icons, e),
-                Some(Ok(points)) => charts(points, range),
+                Some(Err(e)) => offline(&icons, e, h),
+                Some(Ok(f)) => with_banner(&icons, &f.offline, charts(&f.data, range)),
             }
         },
     );
     page(heading(f.name.clone()))
-        .back(move |cx| cx.update(h, |ui: &mut Ui| ui.open = None))
+        .back(move |cx| cx.update(h, |ui: &mut Ui| ui.screen = Screen::List))
         .child(
             segmented(RANGES.map(|r| r.0), range)
                 .on_change(move |cx, i| cx.update(h, move |ui: &mut Ui| ui.range = i)),
@@ -375,16 +458,60 @@ fn message(s: &str) -> Element {
     container(text(s).color(Role::Muted)).padding(24.0).into()
 }
 
-fn offline(icons: &Icons, e: &str) -> Element {
+/// The server can't be reached and nothing is saved to show instead.
+fn offline(icons: &Icons, e: &str, h: Handle<Ui>) -> Element {
     column([
         icon(&icons.offline).size(48.0).color(Role::Muted).into(),
         text("Server nicht erreichbar, neuer Versuch…").into(),
-        text(format!("{API}: {e}")).size(12.0).color(Role::Muted).into(),
+        text(format!("{}: {e}", store::server())).size(12.0).color(Role::Muted).into(),
+        button(text("Einstellungen")).on_click(move |cx| open_settings(cx, h)).into(),
     ])
     .gap(8.0)
     .padding(24.0)
     .align(AlignItems::CENTER)
     .into()
+}
+
+fn settings_page(ui: &Ui, h: Handle<Ui>) -> Element {
+    let save = move |cx: &mut EventCx| {
+        cx.update(h, |ui: &mut Ui| match store::set_server(&ui.draft) {
+            Ok(_) => ui.screen = Screen::List,
+            Err(e) => ui.error = Some(e),
+        })
+    };
+    let error: Element = match &ui.error {
+        Some(e) => text(e.clone()).size(13.0).color(Color::hex(0xd64545)).into(),
+        None => spacer().into(),
+    };
+    page(heading("Einstellungen"))
+        .back(move |cx| cx.update(h, |ui: &mut Ui| ui.screen = Screen::List))
+        .child(
+            column([
+                text("Server").size(14.0).color(Role::Muted).into(),
+                text_input(ui.draft.clone())
+                    .placeholder(API)
+                    .on_change(move |cx, s| cx.update(h, move |ui: &mut Ui| ui.draft = s))
+                    .on_submit(save)
+                    .into(),
+                error,
+                text("Die Adresse von baeder-server, z. B. http://192.168.1.10:8080. Ohne Verbindung zeigt die App die zuletzt geladenen Daten.")
+                    .size(13.0)
+                    .color(Role::Muted)
+                    .into(),
+                row([
+                    button(text("Speichern")).on_click(save).into(),
+                    button(text("Standard").color(Role::Ink))
+                        .color(Role::Surface)
+                        .on_click(move |cx| cx.update(h, |ui: &mut Ui| ui.draft = API.into()))
+                        .into(),
+                ])
+                .gap(12.0)
+                .into(),
+            ])
+            .gap(8.0)
+            .padding_top(12.0),
+        )
+        .into()
 }
 
 #[cfg(target_os = "android")]
@@ -393,5 +520,30 @@ fn android_main(app: dfui::AndroidApp) {
     android_logger::init_once(
         android_logger::Config::default().with_max_level(log::LevelFilter::Info),
     );
+    if let Some(dir) = app.internal_data_path() {
+        store::init(dir);
+    }
     dfui::run_android(Baeder::new(), app);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn falls_back_to_the_saved_answer() {
+        let dir = std::env::temp_dir().join(format!("baeder-test-{}", std::process::id()));
+        store::init(dir.clone());
+        assert_eq!(store::normalize(" 192.168.1.10:8080/ ").unwrap(), "http://192.168.1.10:8080");
+        assert!(store::normalize("not an address").is_err());
+
+        // Nothing listens on port 9 of localhost.
+        let down = "http://127.0.0.1:9";
+        assert!(get::<Vec<u8>>(down, "/x").is_err());
+        store::save("/x", "[1,2]");
+        let f = get::<Vec<u8>>(down, "/x").unwrap();
+        assert_eq!(f.data, [1, 2]);
+        assert!(f.offline.is_some());
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
