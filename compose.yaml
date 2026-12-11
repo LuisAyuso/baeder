@@ -1,0 +1,10 @@
+services:
+  baeder:
+    build: .
+    restart: unless-stopped
+    # Owner of ./data on the host (`id -u`:`id -g`); create ./data before the first start.
+    user: "1000:1000"
+    ports:
+      - "8090:8080"
+    volumes:
+      - ./data:/data
