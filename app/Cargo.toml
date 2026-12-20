@@ -9,8 +9,8 @@ publish = false
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-dfui = "0.2.1"
-dfui-plot = "0.2.1"
+dfui = "0.3"
+dfui-plot = "0.3"
 jiff.workspace = true
 serde.workspace = true
 serde_json = "1"
