@@ -9,14 +9,15 @@ publish = false
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-dfui = "0.4.2"
-dfui-plot = "0.4.2"
+dfui = "0.5"
+dfui-plot = "0.5"
 jiff.workspace = true
 serde.workspace = true
 serde_json = "1"
 ureq.workspace = true
 
 [target.'cfg(target_os = "android")'.dependencies]
+dfui-android-glue = "0.5"
 android_logger = "0.15"
 log = "0.4"
 
